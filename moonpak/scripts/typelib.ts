@@ -69,6 +69,7 @@ const isType = (ident: string): BasicType | null | { error: string } => {
   }
   return { kind: 'basic', signed: m[1] === 'i', bits };
 };
+const is81632 = (num: number) => num === 8 || num === 16 || num === 32;
 
 function nextPowerOf2(n: number) {
   n = (n - 1) >>> 0;
@@ -89,7 +90,7 @@ function replaceExt(file: string, ext: string) {
   return `${file}.${ext}`;
 }
 
-const validExt = (file: string) => /\.(h|c|hpp|cpp|js|ts)$/.test(file);
+const validExt = (file: string) => /\.(h|c|hpp|cpp|js|mjs)$/.test(file);
 
 function assertNever(val: never): never {
   console.error('Unexpected never value:', val);
@@ -229,6 +230,8 @@ function lex(file: string, fileData: string, ctx: Context) {
             }
           } else if (isKeyword(str)) {
             tokens.push({ kind: 'keyword', str, loc: loc() });
+          } else if (str.endsWith('_')) {
+            pushError(`Identifiers cannot end in '_'; invalid: "${str}"`);
           } else {
             tokens.push({ kind: 'ident', str, loc: loc() });
           }
@@ -1323,6 +1326,10 @@ type UnderlyingTypeNode =
   | SymbolNodeStruct
   | SymbolNodeUnion;
 
+function isBasicType(type: UnderlyingTypeNode): type is BasicType {
+  return type.kind === 'basic';
+}
+
 function makeSymbolNodeConstValue(
   name: string[],
   fullFile: string,
@@ -1381,10 +1388,7 @@ function validateStorageType(
   loc: Location,
   ctx: Context
 ): type is BasicType {
-  if (
-    type.kind !== 'basic' ||
-    (type.bits !== 8 && type.bits !== 16 && type.bits !== 32)
-  ) {
+  if (type.kind !== 'basic' || !is81632(type.bits)) {
     ctx.error({ err: `${hint} must be one of u8/u16/u32/i8/i16/i32`, loc });
     return false;
   }
@@ -1754,8 +1758,13 @@ function buildField(
 }
 
 function validateCounts(
-  eachField: (eachFunc: (field: SymbolNodeStructDataField, loc: Location) => true | null) => true | null,
-  findField: (name: string) => { field: SymbolNodeStructDataField | null, containerArray: number | null },
+  eachField: (
+    eachFunc: (field: SymbolNodeStructDataField, loc: Location) => true | null
+  ) => true | null,
+  findField: (name: string) => {
+    field: SymbolNodeStructDataField | null;
+    containerArray: number | null;
+  },
   ctx: Context
 ): true | null {
   // validate @count's point to valid fields
@@ -1840,7 +1849,7 @@ function buildFields(
     const baseType = underlyingType(field.type);
     switch (baseType.kind) {
       case 'basic': {
-        if (!containerType && baseType.bits !== 8 && baseType.bits !== 16 && baseType.bits !== 32) {
+        if (!containerType && !is81632(baseType.bits)) {
           return ctx.error({
             err: `Invalid field size (${baseType.bits} bit${baseType.bits === 1 ? '' : 's'}); ` +
               `must be 8, 16, or 32 bits${fieldAST.name ? `: "${fieldAST.name.str}"` : ''}`,
@@ -1894,7 +1903,7 @@ function buildFields(
       return ctx.error({ err: `Cannot specify bit fields with non-primitive type`, loc });
     }
     const container = containerType.bits;
-    if (container !== 8 && container !== 16 && container !== 32) {
+    if (!is81632(container)) {
       return ctx.error({
         err: `Invalid container for bit fields; ` +
           `expecting 8, 16, or 32 bits, instead got ${container}`,
@@ -1971,7 +1980,7 @@ function buildStruct(
       } else {
         noteAlign = evalExpr(note.expr, symbols, null, ctx);
         if (noteAlign === null) return null;
-        if (noteAlign !== 8 && noteAlign !== 16 && noteAlign !== 32) {
+        if (!is81632(noteAlign)) {
           return ctx.error({ err: `Invalid @align; must be one of 8, 16, or 32`, loc: note.loc });
         }
       }
@@ -2087,7 +2096,7 @@ function buildUnion(
       } else {
         noteAlign = evalExpr(note.expr, symbols, null, ctx);
         if (noteAlign === null) return null;
-        if (noteAlign !== 8 && noteAlign !== 16 && noteAlign !== 32) {
+        if (!is81632(noteAlign)) {
           return ctx.error({ err: `Invalid @align; must be one of 8, 16, or 32`, loc: note.loc });
         }
       }
@@ -2600,11 +2609,13 @@ class Emitter {
   fullFile: string;
   cFile: CXXFile;
   cppFile: CXXFile;
+  jsFile: JSFile;
 
-  constructor(fullFile: string, cFile: CXXFile, cppFile: CXXFile) {
+  constructor(fullFile: string, cFile: CXXFile, cppFile: CXXFile, jsFile: JSFile) {
     this.fullFile = fullFile;
     this.cFile = cFile;
     this.cppFile = cppFile;
+    this.jsFile = jsFile;
   }
 
   emitConstValue(sym: SymbolNodeConstValue) {
@@ -2612,6 +2623,7 @@ class Emitter {
 
     this.cFile.pushConstValue(sym);
     this.cppFile.pushConstValue(sym);
+    this.jsFile.pushConstValue(sym);
 
     emitEnd(sym);
   }
@@ -2621,6 +2633,7 @@ class Emitter {
 
     this.cFile.pushConstFunction(sym);
     this.cppFile.pushConstFunction(sym);
+    this.jsFile.pushConstFunction(sym);
 
     emitEnd(sym);
   }
@@ -2630,6 +2643,7 @@ class Emitter {
 
     this.cFile.pushEnum(sym);
     this.cppFile.pushEnum(sym);
+    this.jsFile.pushEnum(sym);
 
     emitEnd(sym);
   }
@@ -2644,10 +2658,25 @@ class Emitter {
     for (const field of sym.data.fields) {
       this.emitSymbol(field.type);
     }
-    if (sym.data.fields.length > 0) {
-      this.cFile.pushStruct(sym);
+
+    const fieldNames: string[] = [];
+    let reserved = 1;
+    for (let { name } of sym.data.fields) {
+      if (!name) {
+        do {
+          name = `reserved${reserved++}`;
+        } while (sym.data.fields.some(
+          f => f.name === name || f.bitFields?.fields.some(b => b.name === name)
+        ));
+      }
+      fieldNames.push(name);
     }
-    this.cppFile.pushStruct(sym);
+
+    if (sym.data.fields.length > 0) {
+      this.cFile.pushStruct(sym, fieldNames);
+    }
+    this.cppFile.pushStruct(sym, fieldNames.map(n => `${n}_`));
+    this.jsFile.pushStruct(sym, fieldNames);
 
     emitEnd(sym);
   }
@@ -2668,6 +2697,7 @@ class Emitter {
       this.cFile.pushUnion(sym);
     }
     this.cppFile.pushUnion(sym);
+    this.jsFile.pushUnion(sym);
 
     emitEnd(sym);
   }
@@ -2852,7 +2882,6 @@ function applySetStart(expr: string, start: number | null) {
 
 function cGetBitField(
   bf: SymbolNodeStructDataField,
-  signed: boolean,
   data: string,
   index: string | null,
   cpp: boolean
@@ -2864,6 +2893,8 @@ function cGetBitField(
     x = `(${x} - ${size} * ${index})`;
   }
 
+  const utype = underlyingType(bf.type);
+  const signed = utype.kind === 'basic' ? utype.signed : false;
   const get = `((${signed ? 'i32' : 'u32'})(((u32)${data}) << ${x})) >> ${32 - size}`;
   const cast = cpp && bf.type.kind === 'enum'
     ? `static_cast<${bf.type.name.join('_')}>`
@@ -3142,7 +3173,7 @@ class CXXFile {
       switch (expr.kind) {
         case 'number': return `${expr.value}`;
         case 'unary':
-          return `${expr.op}${walk(expr.value)}`;
+          return `${expr.op}(${walk(expr.value)})`;
         case 'binary':
           return `(${walk(expr.left)} ${expr.op} ${walk(expr.right)})`;
         case 'ternary':
@@ -3270,7 +3301,12 @@ class CXXFile {
     const methodGetCount = this.method('get', structName, count, 'x');
     const methodSetCount = this.method('set', structName, count, 'x');
 
-    this.defines.push([methodCount.name(), methodGetCount.name()]);
+    this.pushStaticInline(
+      'u32',
+      methodCount,
+      [[`const ${argObj[0]}`, argObj[1]]],
+      [`return ${methodGetCount.call('obj')};`]
+    );
 
     if (isBasic) {
       this.pushStaticInline(
@@ -3291,7 +3327,7 @@ class CXXFile {
         [argObj, argOut],
         [
           `u32 index = ${methodGetCount.call('obj')} - 1;`,
-          `*out = *${methodGet.call('obj', 'index')};`,
+          `*out = *${methodGet.asConst().call('obj', 'index')};`,
           `${methodSetCount.call('obj', 'index')};`,
           'return obj;',
         ]
@@ -3325,11 +3361,7 @@ class CXXFile {
 
     const utype = underlyingType(field.type);
 
-    function isBasic(type: UnderlyingTypeNode): type is BasicType {
-      return type.kind === 'basic';
-    }
-
-    const getType = isBasic(utype)
+    const getType = isBasicType(utype)
       ? this.fmt.type(field.type, field.start !== null)
       : `${this.fmt.cType(field.type, false)} *`;
     const objType = `${this.fmt.cType(struct, false)} *`;
@@ -3339,7 +3371,7 @@ class CXXFile {
     const argOut: Arg = [`${this.fmt.cType(field.type, false)}`, '*out'];
     const argIndex: Arg = ['u32', 'index'];
     const argBIndex: Arg = ['u32', 'bindex'];
-    const argValue: Arg = isBasic(utype)
+    const argValue: Arg = isBasicType(utype)
       ? [getType, 'value']
       : [`const ${this.fmt.cType(field.type, false)}`, '*value'];
 
@@ -3354,7 +3386,7 @@ class CXXFile {
     const objIndex = field.array === null ? `obj->${name}` : `obj->${name}[index]`;
 
     let get: string[], set: string[];
-    if (isBasic(utype)) {
+    if (isBasicType(utype)) {
       // field is basic/enum
       if (!field.broken) {
         if (this.cpp && field.type.kind === 'enum') {
@@ -3437,20 +3469,22 @@ class CXXFile {
     );
 
     if (field.array !== null) {
-      this.pushStaticInlineConstArg(
-        this.cpp
-        ? `${this.fmt.type(field.type, false)} *`
-        : `${this.fmt.type(underlyingType(field.type), false)} *`,
-        methodFirst,
-        argObj,
-        [],
-        [`return &obj->${name}[0];`]
-      );
+      if (!field.broken) {
+        this.pushStaticInlineConstArg(
+          this.cpp
+          ? `${this.fmt.type(field.type, false)} *`
+          : `${this.fmt.type(underlyingType(field.type), false)} *`,
+          methodFirst,
+          argObj,
+          [],
+          [`return &obj->${name}[0];`]
+        );
+      }
       this.pushStructFieldArray(
         struct.name,
         name,
         field.array,
-        isBasic(utype),
+        isBasicType(utype),
         field.count,
         getType,
         objType,
@@ -3464,7 +3498,7 @@ class CXXFile {
     }
 
     if (field.bitFields) {
-      if (!isBasic(utype)) {
+      if (!isBasicType(utype)) {
         throw new Error('Cannot have bitFields on struct/union');
       }
       for (const bf of field.bitFields.fields) {
@@ -3473,7 +3507,6 @@ class CXXFile {
         if (bf.type.kind !== 'basic' && bf.type.kind !== 'enum') {
           throw new Error("BitField type isn't basic");
         }
-        const signed = bf.type.kind === 'basic' ? bf.type.signed : false;
 
         const methodFGet = this.method('fget', struct.name, bf.name, 'b');
         const methodFSet = this.method('fset', struct.name, bf.name, 'b');
@@ -3496,7 +3529,7 @@ class CXXFile {
           bf.array === null
           ? [argData]
           : [argData, argBIndex],
-          cGetBitField(bf, signed, 'data', bf.array ? 'bindex' : null, this.cpp)
+          cGetBitField(bf, 'data', bf.array ? 'bindex' : null, this.cpp)
         );
         this.pushStaticInline(
           this.fmt.type(field.type, false),
@@ -3582,21 +3615,9 @@ class CXXFile {
     printer.push(tab + cPrintNewline());
   }
 
-  pushStruct(struct: SymbolNodeStruct) {
+  pushStruct(struct: SymbolNodeStruct, fieldNames: string[]) {
     if (!struct.data) {
       throw new Error('Struct missing data');
-    }
-    const fieldNames: string[] = [];
-    let reserved = 1;
-    for (let { name } of struct.data.fields) {
-      if (!name) {
-        do {
-          name = `reserved${reserved++}`;
-        } while (struct.data.fields.some(
-          f => f.name === name || f.bitFields?.fields.some(b => b.name === name)
-        ));
-      }
-      fieldNames.push(this.cpp ? `${name}_` : name);
     }
 
     this.structsAndUnions.push({ kind: 'struct', data: { struct, fieldNames } });
@@ -3615,18 +3636,17 @@ class CXXFile {
       if (field.bitFields === null) {
         if (!field.name) continue;
 
-        const methodGet = this.method('get', struct.name, field.name, 'x');
+        const methodGetGen = this.method('get', struct.name, field.name, 'x');
+        const methodGet = field.type.kind === 'struct' || field.type.kind === 'union'
+          ? methodGetGen.asConst()
+          : methodGetGen;
 
         if (field.array === null) {
           printer.push(cPrintPad('pad + 2'));
           const space = field.type.kind === 'basic' || field.type.kind === 'enum' ? ' ' : '';
           printer.push(cPrintStr(`${field.name}:${space}`));
 
-          const value =
-            (field.type.kind === 'struct' || field.type.kind === 'union'
-              ? methodGet.asConst()
-              : methodGet
-            ).call('obj');
+          const value = methodGet.call('obj');
           if (field.type.kind === 'basic') {
             printer.push(this.fmt.printValue(field.type, value, 'pad + 2', field.start !== null));
             printer.push(cPrintNewline());
@@ -3842,7 +3862,9 @@ class CXXFile {
     if (this.enums.length > 0) h.push('');
     for (const enu of this.enums) {
       if (this.cpp) {
-        h.push(`enum class ${this.fmt.cName(enu.name)} : ${this.fmt.containerType(enu.type, false)} {`);
+        h.push(
+          `enum class ${this.fmt.cName(enu.name)} : ${this.fmt.containerType(enu.type, false)} {`
+        );
       } else {
         h.push(`enum ${this.fmt.cName(enu.name)} {`);
       }
@@ -4086,13 +4108,922 @@ class CXXFile {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
 //
+// JS emitter
+//
+
+function jsArgs(...args: (string | null)[]): string {
+  return args.filter(a => !!a).join(', ');
+}
+
+type JSCast = { body: string; signed: boolean; bits: number };
+function jsCast(signed: boolean, bits: number, current: JSCast | string): JSCast {
+  if (typeof current !== 'string' && (
+    (current.signed === signed && current.bits <= bits) ||
+    (!current.signed && signed && current.bits < bits)
+  )) {
+    return { body: current.body, signed, bits };
+  }
+  const body = typeof current === 'string' ? current : current.body;
+  if (bits === 32) {
+    return { body: `(${body}) ${signed ? '>>' : '>>>'} 0`, signed, bits };
+  }
+  const shift = 32 - bits;
+  return signed
+    ? { body: `(${body}) << ${shift} >> ${shift}`, signed, bits }
+    : { body: `(${body}) & 0x${(Math.pow(2, bits) - 1).toString(16)}`, signed, bits };
+}
+
+function jsUint32(num: number): string {
+  if (num < 0) num += 0x100000000;
+  let str = num.toString(16);
+  while (
+    str.length < 2 ||
+    (str.length > 2 && str.length < 4) ||
+    (str.length > 4 && str.length < 8)
+  ) str = `0${str}`;
+  return `0x${str}`;
+}
+
+function jsGetBitField(
+  bf: SymbolNodeStructDataField,
+  data: string,
+  index: string | null,
+): string[] {
+  const size = bf.array === null ? bf.smallSize : bf.smallSize / bf.array;
+
+  let x = `${32 - size - bf.smallOffset}`;
+  if (index !== null) {
+    x = `(${x} - ${size} * ${index})`;
+  }
+
+  const utype = underlyingType(bf.type);
+  const signed = utype.kind === 'basic' ? utype.signed : false;
+  const get = `(${data} << ${x}) ${signed ? '>>' : '>>>'} ${32 - size}`;
+
+  return [`    return ${applyGetStart(get, bf.start)};`];
+}
+
+function jsSetBitField(
+  bf: SymbolNodeStructDataField,
+  data: string,
+  index: string | null,
+  value: string,
+  containerSigned: boolean,
+  containerBits: number
+): string[] {
+  const size = bf.array === null ? bf.smallSize : bf.smallSize / bf.array;
+
+  value = applySetStart(`${value}`, bf.start);
+
+  const body = `((${data} & ~(mask << offset)) | ((${value} & mask) << offset))`;
+
+  return [
+    `    const mask = ${jsUint32((2 ** size) - 1)};`,
+    `    const offset = ${index === null
+      ? `${bf.smallOffset}`
+      : `${bf.smallOffset === 0 ? '' : `${bf.smallOffset} + `}${size} * ${index}`};`,
+    `    return ${jsCast(containerSigned, containerBits, { body, bits: 32, signed: true }).body};`,
+  ];
+}
+
+function jsSymbols(symbols: SymbolMap) {
+  const result: { name: string; fullFile: string }[] = [];
+
+  const walk = (sym: SymbolNode) => {
+    result.push({
+      name: sym.name.join('_'),
+      fullFile: sym.fullFile
+    });
+
+    if (sym.kind === 'struct' || sym.kind === 'union') {
+      for (const child of sym.children.values()) {
+        walk(child);
+      }
+    }
+
+    if (sym.kind === 'union') {
+      result.push({
+        name: ['Tag', ...sym.name].join('_'),
+        fullFile: sym.fullFile
+      });
+
+      if (!sym.data) {
+        throw new Error('Union missing data');
+      }
+
+      for (const v of sym.data.variants) {
+        if (v.struct && !v.isSubtype) {
+          walk(v.struct);
+        }
+      }
+    }
+  };
+
+  for (const sym of symbols.values()) {
+    walk(sym);
+  }
+
+  return result;
+}
+
+class JSFile {
+  includes: Include[];
+  file: string;
+  symbolFiles: { name: string; fullFile: string }[];
+  fmt: {
+    name(...args: (string | string[])[]): string;
+    uname(...args: (string | string[])[]): string;
+  };
+  constValues: {
+    type: BasicType;
+    name: string[];
+    value: string;
+  }[] = [];
+  constFunctions: {
+    name: string[];
+    params: string[];
+    casts: string[];
+    body: string;
+  }[] = [];
+  enums: {
+    type: BasicType;
+    name: string[];
+    options: { name: string; value: number }[];
+  }[] = [];
+  structsAndUnions: (
+    {
+      kind: 'struct';
+      name: string[];
+      bytes: number;
+      data: { struct: SymbolNodeStruct; fieldNames: string[] };
+    } |
+    {
+      kind: 'union';
+      name: string[];
+      bytes: number;
+      data: { union: SymbolNodeUnion };
+    }
+  )[] = [];
+
+  constructor(includes: Include[], file: string, symbols: SymbolMap) {
+    this.includes = includes;
+    this.file = file;
+    this.symbolFiles = jsSymbols(symbols);
+    this.fmt = {
+      name: (...args: (string | string[])[]): string =>
+        args
+          .map(g => Array.isArray(g) ? g.filter(Boolean).join('.') : g)
+          .filter(Boolean)
+          .join('.'),
+      uname: (...args: (string | string[])[]): string =>
+        args
+          .map(g => Array.isArray(g) ? g.filter(Boolean).join('_') : g)
+          .filter(Boolean)
+          .join('_'),
+    };
+  }
+
+  pushConstValue(cons: SymbolNodeConstValue) {
+    if (!cons.data) {
+      throw new Error('Const missing data');
+    }
+    this.constValues.push({ type: cons.data.type, name: cons.name, value: `${cons.data.value}` });
+  }
+
+  pushConstFunction(cons: SymbolNodeConstFunction) {
+    const data = cons.data;
+    if (!data) {
+      throw new Error('Const missing data');
+    }
+
+    const promote = (v: JSCast) => jsCast(v.signed || v.bits < 32, 32, v);
+
+    const walk = (expr: ConstExpr): JSCast => {
+      switch (expr.kind) {
+        case 'number':
+          return {
+            body: `${expr.value}`,
+            signed: expr.value < 0,
+            bits: Math.max(1, 32 - Math.clz32(Math.abs(expr.value)))
+          };
+
+        case 'unary': {
+          const v = promote(walk(expr.value));
+          switch (expr.op) {
+            case '!':
+              return {
+                body: `(${v.body}) ? 0 : 1`,
+                signed: false,
+                bits: 1
+              };
+            case '~':
+              return jsCast(v.signed, 32, {
+                body: `~(${v.body})`,
+                signed: true,
+                bits: 32
+              });
+            case '+':
+              return v;
+            case '-':
+              return jsCast(v.signed, 32, `-(${v.body})`);
+            default:
+              throw new Error(`Unknown unary operator: ${expr.op}`);
+          }
+        }
+
+        case 'binary': {
+          const L = promote(walk(expr.left));
+          const R = promote(walk(expr.right));
+          const op = expr.op;
+
+          if (op === '&&' || op === '||') {
+            return {
+              body: `(${L.body}) ${op} (${R.body}) ? 1 : 0`,
+              signed: false,
+              bits: 1
+            };
+          }
+
+          if (op === '<<' || op === '>>') {
+            const shift = op === '>>' && !L.signed ? '>>>' : op;
+            return jsCast(L.signed, 32, {
+              body: `(${L.body}) ${shift} (${R.body})`,
+              signed: shift !== '>>>',
+              bits: 32
+            });
+          }
+
+          const signed = L.signed && R.signed;
+          const lb = jsCast(signed, 32, L).body;
+          const rb = jsCast(signed, 32, R).body;
+
+          if (
+            op === '==' ||
+            op === '!=' ||
+            op === '<' ||
+            op === '<=' ||
+            op === '>' ||
+            op === '>='
+          ) {
+            return {
+              body: `(${lb}) ${op} (${rb}) ? 1 : 0`,
+              signed: false,
+              bits: 1
+            };
+          }
+
+          if (op === '*') {
+            return jsCast(signed, 32, {
+              body: `Math.imul(${lb}, ${rb})`,
+              signed: true,
+              bits: 32
+            });
+          }
+
+          return jsCast(signed, 32, `(${lb}) ${op} (${rb})`);
+        }
+
+        case 'ternary': {
+          const c = walk(expr.condition);
+          const t = promote(walk(expr.whenTrue));
+          const f = promote(walk(expr.whenFalse));
+          const signed = t.signed && f.signed;
+          return {
+            body: `(${c.body}) ? (${jsCast(signed, 32, t).body}) : (${jsCast(signed, 32, f).body})`,
+            signed,
+            bits: 32
+          };
+        }
+
+        case 'param': {
+          const p = data.params.find(p => p.name === expr.name);
+          if (!p) {
+            throw new Error(`Missing parameter: ${expr.name}`);
+          }
+          return {
+            body: this.fmt.name(expr.name),
+            signed: p.type.signed,
+            bits: p.type.bits
+          };
+        }
+
+        case 'symbol': {
+          const sym = expr.sym.data;
+          if (!sym) {
+            throw new Error('Missing sym data');
+          }
+          return {
+            body: this.fmt.uname(expr.sym.name),
+            signed: sym.type.signed,
+            bits: sym.type.bits
+          };
+        }
+
+        case 'call': {
+          const sym = expr.sym.data;
+          if (!sym) {
+            throw new Error('Missing sym data');
+          }
+          return {
+            body:
+              `${this.fmt.uname(expr.sym.name)}(${expr.args.map(a => walk(a).body).join(', ')})`,
+            signed: sym.type.signed,
+            bits: sym.type.bits
+          };
+        }
+
+        default:
+          assertNever(expr);
+      }
+    };
+
+    this.constFunctions.push({
+      name: cons.name,
+      params: data.params.map(({ name }) => name),
+      casts: data.params.map(({ name, type }) =>
+        `  ${name} = ${jsCast(type.signed, type.bits, name).body};`
+      ),
+      body: jsCast(data.type.signed, data.type.bits, walk(data.expr)).body
+    });
+  }
+
+  pushJSEnum(type: BasicType, name: string[], options: { name: string; value: number }[]) {
+    this.enums.push({ type, name, options });
+  }
+
+  pushEnum(enu: SymbolNodeEnum) {
+    if (!enu.data) {
+      throw new Error('Enum missing data');
+    }
+    this.pushJSEnum(enu.data.type, enu.name, enu.data.options);
+  }
+
+  pushStruct(struct: SymbolNodeStruct, fieldNames: string[]) {
+    if (!struct.data) {
+      throw new Error('Struct missing data');
+    }
+
+    this.structsAndUnions.push({
+      kind: 'struct',
+      name: struct.name,
+      bytes: struct.data.size / 8,
+      data: { struct, fieldNames }
+    });
+  }
+
+  pushUnion(union: SymbolNodeUnion) {
+    if (!union.data) {
+      throw new Error('Union missing data');
+    }
+
+    this.pushJSEnum(
+      union.data.tagType,
+      ['Tag', ...union.name],
+      union.data.variants.map(v => ({ name: v.name, value: v.tag }))
+    );
+
+    this.structsAndUnions.push({
+      kind: 'union',
+      name: union.name,
+      bytes: union.data.size / 8,
+      data: { union }
+    });
+  }
+
+  outputPrinterValue(
+    tab: string,
+    js: string[],
+    label: string | null,
+    name: string,
+    type: TypeNode,
+    args: string
+  ) {
+    if (type.kind === 'enum') {
+      js.push(
+        `${tab}out.push(p${
+          label ? ` + ${JSON.stringify(`  ${label}: `)}` : ''
+        } + ${this.fmt.uname(type.name)}.toString(this.${name}(${args})));`
+      );
+    } else if (isBasicType(type)) {
+      js.push(
+        `${tab}out.push(p${
+          label ? ` + ${JSON.stringify(`  ${label}: `)}` : ''} + this.${name}(${args}));`
+      );
+    } else {
+      js.push(
+        `${tab}out.push(${label ? `p + ${JSON.stringify(`  ${label}:`)}, ` : ''}` +
+          `this.${name}(${args}).toStringPad(${label ? 'pad + 4' : 'pad'}));`
+      );
+    }
+  }
+
+  outputPrinterArray(
+    tab: string,
+    js: string[],
+    name: string,
+    array: number | null,
+    count: string | null,
+    i: string,
+    body: () => void
+  ) {
+    if (array !== null) {
+      const countExpr = count ? `this.${count}()` : `${array}`;
+      js.push(
+        tab + `out.push(p + ${JSON.stringify(`  ${name}: [`)});`,
+        tab + 'p += "    ";',
+        tab + 'pad += 4;',
+        tab + `for (let ${i} = 0, ${i}Max = ${countExpr}; ${i} < ${i}Max; ${i}++) {`
+      );
+    }
+    body();
+    if (array !== null) {
+      js.push(
+        tab + '}',
+        tab + 'pad -= 4;',
+        tab + 'p = p.substr(4);',
+        tab + 'out.push(p + "  ]");'
+      );
+    }
+  }
+
+  outputArrayMethods(
+    js: string[],
+    array: number | null,
+    count: string | null,
+    name: string,
+    returnStruct: string | null,
+  ) {
+    if (array === null) return;
+    const mname = `${name.charAt(0).toUpperCase()}${name.substr(1)}`;
+    js.push(
+      '',
+      `  static max${mname}() {`,
+      `    return ${array};`,
+      '  }',
+    );
+    if (count === null) return;
+    js.push(
+      '',
+      `  count${mname}() {`,
+      `    return this.${count}();`,
+      '  }',
+      '',
+      `  pop${mname}() {`,
+      `    const index = this.${count}() - 1;`,
+      `    const value = this.${name}(index);`,
+      `    this.${count}(index);`,
+    );
+    if (returnStruct) {
+      js.push(`    return ${returnStruct}.copy(value);`);
+    } else {
+      js.push('    return value;');
+    }
+    js.push(
+      '  }',
+      '',
+      `  push${mname}(value) {`,
+      `    const index = this.${count}();`,
+      `    this.${name}(index, value);`,
+      `    this.${count}(index + 1);`,
+      '    return index;',
+      '  }',
+      '',
+      `  clear${mname}() {`,
+      `    return this.${count}(0);`,
+      '  }',
+    );
+  }
+
+  output(): string {
+    const js: string[] = [];
+
+    { // process includes
+      const visited = new Set<string>();
+
+      const walk = (inc: Include) => {
+        if (visited.has(inc.fullFile)) return;
+        visited.add(inc.fullFile);
+
+        const syms = this.symbolFiles
+          .filter(({ fullFile }) => fullFile === inc.fullFile)
+          .map(({ name }) => name);
+
+        if (syms.length > 0) {
+          let file = replaceExt(
+            path.relative(path.dirname(this.file), inc.fullFile),
+            '{{JS_EXTENSION}}'
+          ).replace(/\\/g, '/');
+
+          if (!file.startsWith('./') && !file.startsWith('../')) {
+            file = `./${file}`;
+          }
+
+          js.push(
+            `import { ${syms.join(', ')} } from ${JSON.stringify(file)};`,
+            `export { ${syms.join(', ')} };`,
+          );
+        }
+
+        for (const child of inc.includes) {
+          walk(child);
+        }
+      };
+
+      for (const inc of this.includes) {
+        walk(inc);
+      }
+    }
+
+    if (this.constValues.length > 0) js.push('');
+    for (const { name, value } of this.constValues) {
+      js.push(`export const ${this.fmt.uname(name)} = ${value};`);
+    }
+
+    for (const { name, params, casts, body } of this.constFunctions) {
+      js.push(
+        '',
+        `export function ${this.fmt.uname(name)}(${params.join(', ')}) {`,
+          ...casts,
+        `  return ${body};`,
+        '}',
+      );
+    }
+
+    for (const enu of this.enums) {
+      js.push('', `export const ${this.fmt.uname(enu.name)} = Object.freeze({`);
+      for (let i = 0; i < enu.options.length; i++) {
+        const option = enu.options[i];
+        js.push(`  ${JSON.stringify(option.name)}: ${option.value},`);
+      }
+      js.push(
+        '',
+        '  *[Symbol.iterator]() {',
+      );
+      for (let i = 0; i < enu.options.length; i++) {
+        const option = enu.options[i];
+        js.push(`    yield [${JSON.stringify(option.name)}, ${option.value}];`);
+      }
+      js.push(
+        '  },',
+        '',
+        '  toString(value) {',
+        '    switch (value) {',
+      );
+      for (let i = 0; i < enu.options.length; i++) {
+        const option = enu.options[i];
+        js.push(`      case ${option.value}: return ${JSON.stringify(option.name)};`);
+      }
+      js.push(
+        '      default: ' +
+          `return ${JSON.stringify(`${this.fmt.name(enu.name)}<`)} + value + ">";`,
+        '    }',
+        '  }',
+        '});',
+      );
+    }
+
+    for (const { kind, name: classNameParts, bytes: classBytes, data } of this.structsAndUnions) {
+      const className = this.fmt.uname(classNameParts);
+      js.push(
+        '',
+        `export class ${className} {`,
+        `  static className = ${JSON.stringify(className)};`,
+        `  static classParts = ${JSON.stringify(classNameParts)};`,
+        `  static name = ${JSON.stringify(classNameParts[classNameParts.length - 1])};`,
+        `  static size = ${classBytes};`,
+      );
+
+      // check for children
+      const checkChild = (name: string[]) => {
+        if (isParentChildName(classNameParts, name)) {
+          js.push(`  static ${name[name.length - 1]} = ${this.fmt.uname(name)};`);
+        }
+      };
+
+      for (const { name } of this.enums) {
+        checkChild(name);
+      }
+      for (const child of this.structsAndUnions) {
+        checkChild(child.name);
+      }
+      for (const { type, name } of this.constValues) {
+        if (isParentChildName(classNameParts, name)) {
+          js.push(`  static ${name[name.length - 1]} = ${this.fmt.uname(name)};`);
+        }
+      }
+      for (const { name } of this.constFunctions) {
+        if (isParentChildName(classNameParts, name)) {
+          js.push(`  static ${name[name.length - 1]} = ${this.fmt.uname(name)};`);
+        }
+      }
+
+      const unionTag = kind === 'union'
+        ? this.fmt.uname(['Tag', ...data.union.name])
+        : '';
+      if (kind === 'union') {
+        js.push(`  static Tag = ${unionTag};`);
+      }
+
+      js.push(
+        '',
+        `  constructor(buffer = new ArrayBuffer(${classBytes}), offset = 0) {`,
+        '    this.dataBuffer_ = buffer;',
+        '    this.dataOffset_ = offset;',
+        `    this.dataView_ = new DataView(buffer, offset, ${classBytes});`,
+        '  }',
+        '',
+        '  static copyFromBuffer(buffer, offset = 0) {',
+        `    const obj = new ${className}();`,
+        '    new Uint8Array(obj.dataBuffer_).set(',
+        `      new Uint8Array(buffer, offset, ${classBytes}),`,
+        '      0',
+        '    );',
+        '    return obj;',
+        '  }',
+        '',
+        '  static copy(obj) {',
+        `    return ${className}.copyFromBuffer(obj.dataBuffer_, obj.dataOffset_);`,
+        '  }',
+        '',
+        '  toString() {',
+        '    return this.toStringPad(0);',
+        '  }',
+      );
+
+      if (kind === 'struct') {
+        const { struct, fieldNames } = data;
+        if (!struct.data) {
+          throw new Error('Missing struct data');
+        }
+
+        js.push(
+          '',
+          '  toStringPad(pad) {',
+          '    let p = " ".repeat(pad);',
+          `    const out = [p + ${JSON.stringify(this.fmt.name(classNameParts) + ' {')}];`,
+        );
+        for (let i = 0; i < struct.data.fields.length; i++) {
+          const field = struct.data.fields[i];
+          const name = fieldNames[i];
+          const utype = underlyingType(field.type);
+          this.outputPrinterArray(
+            '    ',
+            js,
+            name,
+            field.array,
+            field.count,
+            'index',
+            () => {
+              if (field.bitFields === null) {
+                this.outputPrinterValue(
+                  field.array === null ? '    ' : '      ',
+                  js,
+                  field.array === null ? name : null,
+                  name,
+                  field.type,
+                  field.array === null ? '' : 'index'
+                );
+              } else {
+                for (const bf of field.bitFields.fields) {
+                  if (!bf.name) continue;
+                  const bfName = bf.name;
+                  this.outputPrinterArray(
+                    field.array === null ? '    ' : '      ',
+                    js,
+                    bf.name,
+                    bf.array,
+                    bf.count,
+                    'bindex',
+                    () =>
+                      this.outputPrinterValue(
+                        field.array === null
+                        ? bf.array === null ? '    ' : '      '
+                        : bf.array === null ? '      ' : '        ',
+                        js,
+                        bf.array === null ? bf.name : null,
+                        bfName,
+                        bf.type,
+                        field.array === null
+                        ? bf.array === null ? '' : 'bindex'
+                        : bf.array === null ? 'index' : 'index, bindex'
+                      )
+                  );
+                }
+              }
+            }
+          );
+        }
+        js.push(
+          '    out.push(p + "}");',
+          '    return out.join("\\n");',
+          '  }',
+        );
+
+        for (let i = 0; i < struct.data.fields.length; i++) {
+          const field = struct.data.fields[i];
+          const name = fieldNames[i];
+          const utype = underlyingType(field.type);
+          const argIndex = field.array === null ? null : 'index';
+          const fieldSize = field.size / (field.array === null ? 1 : field.array);
+          const byte = field.array === null
+            ? `${field.offset / 8}`
+            : (field.offset === 0 ? '' : `${field.offset / 8} + `) +
+              'index' +
+              (fieldSize <= 8 ? '' : ` * ${fieldSize / 8}`);
+
+          this.outputArrayMethods(
+            js,
+            field.array,
+            field.count,
+            name,
+            isBasicType(utype) ? null : this.fmt.uname(utype.name)
+          );
+
+          if (isBasicType(utype)) {
+            const method = (utype.signed ? 'Int' : 'Uint') + utype.bits;
+            const le = utype.bits === 8 ? '' : ', true';
+            js.push(
+              '',
+              `  ${name}(${jsArgs(argIndex, 'value')}) {`,
+              '    if (typeof value === "undefined") {',
+              `      return ${
+                applyGetStart(`this.dataView_.get${method}(${byte}${le})`, field.start)};`,
+              '    } else {',
+              `      this.dataView_.set${method}(${byte}, ${
+                applySetStart('value', field.start)}${le});`,
+              '      return this;',
+              '    }',
+              '  }',
+            );
+            if (field.bitFields) {
+              for (const bf of field.bitFields.fields) {
+                if (!bf.name) continue;
+
+                if (bf.type.kind !== 'basic' && bf.type.kind !== 'enum') {
+                  throw new Error("BitField type isn't basic");
+                }
+
+                const bname = bf.name.charAt(0).toUpperCase() + bf.name.substr(1);
+                const argBIndex = bf.array === null ? null : 'bindex';
+
+                js.push(
+                  '',
+                  `  static fget${bname}(${jsArgs('data', argBIndex)}) {`,
+                  ...jsGetBitField(bf, 'data', argBIndex),
+                  '  }',
+                  '',
+                  `  static fset${bname}(${jsArgs('data', argBIndex, 'value')}) {`,
+                  ...jsSetBitField(bf, 'data', argBIndex, 'value', utype.signed, utype.bits),
+                  '  }',
+                  '',
+                  `  ${bf.name}(${jsArgs(argIndex, argBIndex, 'value')}) {`,
+                  '    if (typeof value === "undefined") {',
+                  `      return ${className}.fget${bname}` +
+                    `(${jsArgs(`this.${name}(${jsArgs(argIndex)})`, argBIndex)});`,
+                  '    } else {',
+                  `      this.${name}(${
+                    jsArgs(
+                      argIndex,
+                      `${className}.fset${bname}(${
+                        jsArgs(`this.${name}(${jsArgs(argIndex)})`, argBIndex, 'value')
+                      })`
+                    )
+                  });`,
+                  '      return this;',
+                  '    }',
+                  '  }',
+                );
+
+                this.outputArrayMethods(
+                  js,
+                  bf.array,
+                  bf.count,
+                  bf.name,
+                  null
+                );
+              }
+            }
+          } else {
+            const classValue = this.fmt.uname(utype.name);
+            js.push(
+              '',
+              `  ${name}(${jsArgs(argIndex, 'value')}) {`,
+              '    if (typeof value === "undefined") {',
+              `      return new ${classValue}(this.dataBuffer_, ` +
+                `this.dataOffset_${byte !== '0' ? ` + ${byte}` : ''});`,
+              '    } else {',
+              '      new Uint8Array(this.dataBuffer_).set(',
+              '        new Uint8Array(value.dataBuffer_, value.dataOffset_, ' +
+                `${classValue}.size),`,
+              `        this.dataOffset_${byte !== '0' ? ` + ${byte}` : ''}`,
+              '      );',
+              '      return this;',
+              '    }',
+              '  }',
+            );
+          }
+        }
+      } else { // union
+        const { union } = data;
+        if (!union.data) {
+          throw new Error('Missing union data');
+        }
+
+        js.push(
+          '',
+          '  toStringPad(pad) {',
+          '    let p = " ".repeat(pad);',
+          `    const out = [p + ${JSON.stringify(this.fmt.name(classNameParts) + ' {')}];`,
+          `    switch (this.tagOf()) {`,
+        );
+        for (const variant of union.data.variants) {
+          js.push(`      case ${variant.tag}:`);
+          if (variant.struct) {
+            const vname = `${variant.name.charAt(0).toLowerCase()}${variant.name.substr(1)}`;
+            js.push(`        out.push(this.${vname}().toStringPad(pad + 2));`);
+          } else {
+            js.push(`        out.push(p + ${JSON.stringify(`  ${variant.name}`)});`);
+          }
+          js.push('        break;');
+        }
+        js.push(
+          '      default:',
+          `        out.push(p + "  " + ${unionTag}.toString(this.tagOf()));`,
+          '        break;',
+          '    }',
+          '    out.push(p + "}");',
+          '    return out.join("\\n");',
+          '  }',
+        );
+
+        const tagBytes = union.data.tagType.bits / 8;
+        const tagMethod = (union.data.tagType.signed ? 'Int' : 'Uint') + union.data.tagType.bits;
+        const tagLE = union.data.tagType.bits === 8 ? '' : ', true';
+        js.push(
+          '',
+          '  tagOf() {',
+          `    return this.dataView_.get${tagMethod}(0${tagLE});`,
+          '  }',
+        );
+
+        for (const variant of union.data.variants) {
+          const vname = `${variant.name.charAt(0).toLowerCase()}${variant.name.substr(1)}`;
+          js.push(
+            '',
+            `  is${variant.name}() { return this.tagOf() === ${variant.tag}; }`,
+          );
+          if (variant.struct) {
+            const sname = this.fmt.uname(variant.struct.name);
+            js.push(
+              '',
+              `  ${vname}(value) {`,
+              '    if (typeof value === "undefined") {',
+              `      return new ${sname}(this.dataBuffer_, this.dataOffset_ + ${tagBytes});`,
+              '    } else {',
+              `      this.dataView_.set${tagMethod}(0, ${variant.tag}${tagLE});`,
+              '      new Uint8Array(this.dataBuffer_).set(',
+              `        new Uint8Array(value.dataBuffer_, value.dataOffset_, ${sname}.size),`,
+              `        this.dataOffset_ + ${tagBytes}`,
+              '      );',
+              '      return this;',
+              '    }',
+              '  }',
+            );
+          } else {
+            js.push(
+              '',
+              `  ${vname}() {`,
+              `    this.dataView_.set${tagMethod}(0, ${variant.tag}${tagLE});`,
+              '    return this;',
+              '  }',
+            );
+          }
+        }
+      }
+
+      js.push('}');
+    }
+
+    return js.join('\n');
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+//
 // generator
 //
 
 async function generate(
   cwd: string,
   inputFile: string
-): Promise<{ h: string; c: string; hpp: string; cpp: string } | { errors: string[] }> {
+): Promise<{
+  h: string;
+  c: string;
+  hpp: string;
+  cpp: string;
+  js: string;
+  mjs: string;
+} | { errors: string[] }> {
   if (path.basename(inputFile).toLowerCase() === `${LIB}.type`.toLowerCase()) {
     return { errors: [`Fatal Error: Reserved filename: ${inputFile}`] };
   }
@@ -4115,11 +5046,15 @@ async function generate(
   const { result: { fullFile, includes } } = buildResult;
   const cFile = new CXXFile(includes, fullFile, false);
   const cppFile = new CXXFile(includes, fullFile, true);
-  const ir = new Emitter(fullFile, cFile, cppFile);
+  const jsFile = new JSFile(includes, fullFile, builder.symbols);
+  const ir = new Emitter(fullFile, cFile, cppFile, jsFile);
   ir.emitSymbols(builder.symbols);
   const [h, c] = cFile.output();
   const [hpp, cpp] = cppFile.output();
-  return { h, c, hpp, cpp };
+  const xs = jsFile.output();
+  const js = xs.replace(/\{\{JS_EXTENSION\}\}/g, 'js');
+  const mjs = xs.replace(/\{\{JS_EXTENSION\}\}/g, 'mjs');
+  return { h, c, hpp, cpp, js, mjs };
 }
 
 const libH = `#pragma once
@@ -4310,10 +5245,11 @@ function printUsage() {
     '-o <out.ext>    Output results from previous input\n' +
     '\n' +
     '                Generates output based on output file extension:\n' +
-    '                  .h    C header file\n' +
-    '                  .c    C source file\n' +
-    '                  .hpp  C++ header file\n' +
-    '                  .cpp  C++ source file\n' +
+    '                  .h        C header file\n' +
+    '                  .c        C source file\n' +
+    '                  .hpp      C++ header file\n' +
+    '                  .cpp      C++ source file\n' +
+    '                  .js/.mjs  JavaScript file\n' +
     '\n' +
     '-s <out.ext>    Output standard library to file (required for runtime)\n' +
     `                Output file must be named ${LIB}.ext, with a valid\n` +
@@ -4411,7 +5347,8 @@ async function main(cwd: string, args: string[]) {
       addWrites(`${hint} (C file)`, '.c', result.c, output);
       addWrites(`${hint} (HPP file)`, '.hpp', result.hpp, output);
       addWrites(`${hint} (CPP file)`, '.cpp', result.cpp, output);
-      // TODO: js file
+      addWrites(`${hint} (JS file)`, '.js', result.js, output);
+      addWrites(`${hint} (MJS file)`, '.mjs', result.mjs, output);
     }
   }
 
